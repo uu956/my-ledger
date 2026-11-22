@@ -1,0 +1,14 @@
+{
+  "name": "personal-ledger",
+  "version": "1.0.0",
+  "private": true,
+  "description": "个人账本 - 多用户理财记账 SaaS 原型",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0",
+    "express": "^4.21.0"
+  }
+}

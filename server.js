@@ -99,6 +99,18 @@ CREATE INDEX IF NOT EXISTS idx_acc_user ON accounts(user_id);
   }
 }
 
+// 兼容迁移：为账户表增加 parent_id（一二级账户）与 sort_order（排序）字段，保留已有数据
+{
+  const cols = (await db.prepare('PRAGMA table_info(accounts)').all()).map((c) => c.name);
+  if (!cols.includes('parent_id')) {
+    await db.exec('ALTER TABLE accounts ADD COLUMN parent_id INTEGER');
+  }
+  if (!cols.includes('sort_order')) {
+    await db.exec('ALTER TABLE accounts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
+    await db.exec('UPDATE accounts SET sort_order = id WHERE sort_order = 0');
+  }
+}
+
 // 兼容迁移：为用户表增加 nickname 昵称字段（老用户按手机号尾号生成）
 {
   const cols = (await db.prepare('PRAGMA table_info(users)').all()).map((c) => c.name);
@@ -174,7 +186,10 @@ function cleanNickname(raw) {
 
 /* ---------------- 认证中间件 ---------------- */
 async function auth(req, res, next) {
-  const token = parseCookies(req).sid;
+  // 优先取请求头里的 token（前端存于 localStorage，避免跨站 cookie 被拦截导致掉线），
+  // 取不到再回退到 cookie（兼容旧版前端）
+  const headerToken = req.headers['x-session-token'];
+  const token = (typeof headerToken === 'string' && headerToken) ? headerToken : parseCookies(req).sid;
   if (!token) return res.status(401).json({ error: '未登录' });
   const row = await db.prepare(`
     SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?
@@ -196,16 +211,51 @@ function checkMonthAccess(req, res) {
 }
 
 app.use(express.json());
-// 静态资源禁用强缓存（每次使用前都向服务器校验版本），避免更新后手机仍用旧页面
+// 首页动态注入资源版本号：每次「请求首页」都生成新的时间戳（而非仅服务启动时一次），
+// 替换 index.html 里 app.js/style.css 的 ?v=。这样即使 WorkBuddy 预览面板/iframe 缓存了页面，
+// 只要重新请求首页就能拿到全新版本号，强制重新加载最新 JS/CSS，彻底避免「修复不生效」。
+// 同时把绝对时间戳换成基于各文件 mtime 的版本号：文件不变则版本稳定（便于复用），
+// 文件一改则版本立刻变化（强制刷新），两全其美。
+function assetVersion() {
+  try {
+    const fsLocal = require('fs');
+    const pathLocal = require('path');
+    const dir = pathLocal.join(__dirname, 'public');
+    const files = ['app.js', 'style.css'];
+    const stamp = files.map(f => {
+      try { return fsLocal.statSync(pathLocal.join(dir, f)).mtimeMs; } catch (e) { return 0; }
+    }).join('-');
+    return String(stamp).replace(/\./g, '');
+  } catch (e) { return String(Date.now()); }
+}
+app.get('/', (req, res, next) => {
+  try {
+    const fsLocal = require('fs');
+    let html = fsLocal.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8');
+    const ASSET_VER = assetVersion();
+    html = html.replace(/([?&]v=)\d+/g, (m, p1) => p1 + ASSET_VER);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    return res.type('html').send(html);
+  } catch (e) { return next(); }
+});
+// 静态资源禁用一切缓存：WorkBuddy 预览面板等 iframe 环境对 no-cache（协商缓存）可能不发起校验，
+// 导致用户一直加载旧的 app.js，修复永远不生效。改为 no-store 强制每次拉取最新，配合版本号双保险。
 app.use(express.static(path.join(__dirname, 'public'), {
-  etag: true,
-  lastModified: true,
-  setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache')
+  etag: false,
+  lastModified: false,
+  setHeaders: (res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  }
 }));
 
 /* ---------------- 截图文件（仅本人可访问自己上传的图片） ---------------- */
 app.use('/uploads', async (req, res, next) => {
-  const token = parseCookies(req).sid;
+  // 图片请求无法带自定义 header，允许 URL 参数 t 携带 token（前端从 localStorage 取）
+  const token = (typeof req.query.t === 'string' && req.query.t) ? req.query.t : parseCookies(req).sid;
   if (!token) return res.status(401).end('未登录');
   const row = await db.prepare('SELECT user_id FROM sessions WHERE token = ?').get(token);
   if (!row) return res.status(401).end('登录已失效');
@@ -338,10 +388,12 @@ function parseReceiptText(rawText) {
   const labelRe = /(?:时间|方式|单号|说明|金额|状态|机构|电话|公众号|成功)$/;
   // 标题行前常带杂字符（如「X 久 全 部 账单」），用包含匹配；候选行排除标签行/纯金额行。
   // 注意不含「交易详情」——它是页面中部的按钮文字，其后是金额/商品副标题而非商户名
-  const isJunkLine = (s) => /^[+-]?\d+(\.\d+)?$/.test(s) || labelRe.test(s) || uiBlacklist.test(s);
+  // 单字/图标行（如账单顶部图标被 OCR 识别成「人」）不能作为商户名
+  const isJunkLine = (s) => /^[+-]?\d+(\.\d+)?$/.test(s) || labelRe.test(s) || uiBlacklist.test(s)
+    || Array.from(s.replace(/\s/g, '')).length < 2;
   for (let i = 0; i < lines.length - 1; i++) {
     if (/全部账单|账单详情|账单明细/.test(lines[i])) {
-      for (let j = i + 1; j < Math.min(i + 4, lines.length); j++) {
+      for (let j = i + 1; j < Math.min(i + 6, lines.length); j++) {
         if (!isJunkLine(lines[j])) { merchant = lines[j].slice(0, 20); break; }
       }
       if (merchant) break;
@@ -373,18 +425,48 @@ function parseReceiptText(rawText) {
       }
     }
   }
-  // 商品/订单说明字段值（真实业务描述，如「腾讯云购买云服务-3301…」）
+  // 商品/订单说明字段值（真实业务描述，如「腾讯云购买云服务-3301…」）——备注严格取这一行
+  // 微信/支付宝账单里商品行的标签写法不固定，OCR 还会把「商品」识别成相近字，故多重兜底
   let goods = null;
+  const cleanGoodsVal = (v) => String(v || '')
+    .replace(/^(?:商品|订单说明|商品名|商品名称|项目名称|项目|货物)[:：]*/, '')
+    .replace(/[-\s]*\d+$/, '')          // 去尾部订单号
+    .replace(/["“”]/g, '')
+    .trim();
+  const goodsLabel = /商品|订单说明|商品名|项目名称|货物/;
   for (const line of lines) {
-    const m = line.match(/^(?:商品|订单说明|项目)[:：]?(.*)$/);
+    // 行首带标签：商品 XXX / 订单说明：XXX
+    let m = line.match(/^(?:商品|订单说明|商品名|商品名称|项目名称|项目|货物)[:：]?(.+)$/);
     if (m) {
-      const v = m[1].replace(/[-\s]*\d+$/, '').trim();
-      if (v && v.length >= 2) { goods = v.slice(0, 30); break; }
+      const v = cleanGoodsVal(m[1]);
+      if (v && Array.from(v).length >= 2 && !isJunkLine(v)) { goods = v.slice(0, 30); break; }
+    }
+    // 标签不在行首（OCR 把图标/杂字拼在前面，如「人商品 XXX」）
+    if (!goods && goodsLabel.test(line)) {
+      const idx = line.search(goodsLabel);
+      const after = line.slice(idx).replace(/^[^:：]{0,4}[:：]?/, ''); // 去标签本身
+      const v = cleanGoodsVal(after);
+      if (v && Array.from(v).length >= 2 && !isJunkLine(v)) { goods = v.slice(0, 30); break; }
+    }
+  }
+  // 最后兜底：金额行（-30.00）紧邻的下一行若是纯文字（非标签/非金额），当作商品信息
+  if (!goods) {
+    for (let i = 0; i < lines.length; i++) {
+      if (/^[+-]?\d+(\.\d+)?$/.test(lines[i])) {
+        for (let j = i + 1; j < Math.min(i + 3, lines.length); j++) {
+          const v = lines[j];
+          if (v && !isJunkLine(v) && !labelRe.test(v) && !goodsLabel.test(v) && Array.from(v).length >= 2) {
+            goods = v.slice(0, 30); break;
+          }
+        }
+      }
+      if (goods) break;
     }
   }
   // 分类：优先按「商户 + 商品」等真实业务文本匹配，避免把页面 UI 文字拼接出的假词
   // （如「服务公交易详情」拼出「公交」）误判成分类；无业务文本时才退回全文匹配
   const catRules = [
+    ['工具', /微信认证|企业微信|小程序认证|认证服务|腾讯计算机|腾讯科技|会员认证|认证费/],
     ['交通', /滴滴|打车|出租车|公交|地铁|加油|停车|高铁|火车|机票|出行|哈啰/],
     ['餐饮', /餐饮|外卖|美团|饿了么|火锅|烧烤|奶茶|咖啡|饮品|餐|饭店|肯德基|麦当劳|星巴克|小吃|茶|饮|食/],
     ['购物', /淘宝|京东|拼多多|商城|超市|便利店|百货|购物|抖音商城|会员商店|山姆|盒马|麦德龙|水果|百果园|生鲜|零食/],
@@ -411,7 +493,7 @@ function parseReceiptText(rawText) {
     const raw = pm[1].replace(/["“”]+/g, '').trim();
     if (/卡/.test(raw) && !raw.includes(account)) accountDetail = raw;
   }
-  return { amount, date, category, account, type, merchant, accountDetail };
+  return { amount, date, category, account, type, merchant, goods, accountDetail };
 }
 
 app.post('/api/analyze', auth, receiptUpload.single('image'), async (req, res) => {
@@ -471,6 +553,7 @@ app.post('/api/analyze', auth, receiptUpload.single('image'), async (req, res) =
           category: parsed.category || rp.category,
           account: parsed.account === '现金' && rp.account !== '现金' ? rp.account : parsed.account,
           merchant: parsed.merchant || rp.merchant,
+          goods: parsed.goods || rp.goods,
           accountDetail: parsed.accountDetail || rp.accountDetail,
           type: parsed.type === 'expense' && rp.type === 'income' ? 'income' : parsed.type
         };
@@ -529,13 +612,14 @@ const DEFAULT_ACCOUNTS = ['现金', '银行卡', '支付宝', '微信'];
 
 async function seedUserData(userId) {
   const insCat = await db.prepare('INSERT INTO categories (user_id, name, parent_id, type, sort_order) VALUES (?,?,?,?,?)');
-  const insAcc = await db.prepare('INSERT INTO accounts (user_id, name) VALUES (?,?)');
+  const insAcc = await db.prepare('INSERT INTO accounts (user_id, name, parent_id, sort_order) VALUES (?,?,?,?)');
   let order = 0;
   for (const c of DEFAULT_CATEGORIES) {
     const pid = (await insCat.run(userId, c.name, null, c.type, order++)).lastInsertRowid;
     for (const sub of c.children) await insCat.run(userId, sub, pid, c.type, order++);
   }
-  for (const a of DEFAULT_ACCOUNTS) await insAcc.run(userId, a);
+  let accOrder = 0;
+  for (const a of DEFAULT_ACCOUNTS) await insAcc.run(userId, a, null, accOrder++);
 }
 
 app.post('/api/register', async (req, res) => {
@@ -554,8 +638,8 @@ app.post('/api/register', async (req, res) => {
   const user = await db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
   const token = crypto.randomBytes(32).toString('hex');
   await db.prepare('INSERT INTO sessions (token, user_id) VALUES (?,?)').run(token, user.id);
-  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`);
-  res.json({ user: publicUser(user) });
+  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; Path=/; Max-Age=2592000; SameSite=None; Secure`);
+  res.json({ user: publicUser(user), token });
 });
 
 app.post('/api/login', async (req, res) => {
@@ -567,18 +651,18 @@ app.post('/api/login', async (req, res) => {
   if (!ok) return res.status(401).json({ error: '手机号或密码错误' });
   const token = crypto.randomBytes(32).toString('hex');
   await db.prepare('INSERT INTO sessions (token, user_id) VALUES (?,?)').run(token, user.id);
-  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; Path=/; Max-Age=2592000; SameSite=Lax`);
-  res.json({ user: publicUser(user) });
+  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; Path=/; Max-Age=2592000; SameSite=None; Secure`);
+  res.json({ user: publicUser(user), token });
 });
 
 app.post('/api/logout', auth, async (req, res) => {
   await db.prepare('DELETE FROM sessions WHERE token = ?').run(req.token);
-  res.setHeader('Set-Cookie', 'sid=; HttpOnly; Path=/; Max-Age=0');
+  res.setHeader('Set-Cookie', 'sid=; HttpOnly; Path=/; Max-Age=0; SameSite=None; Secure');
   res.json({ ok: true });
 });
 
 app.get('/api/me', auth, (req, res) => {
-  res.json({ user: publicUser(req.user) });
+  res.json({ user: publicUser(req.user), token: req.token });
 });
 
 /* ---------------- 修改昵称 ---------------- */
@@ -588,6 +672,17 @@ app.put('/api/profile', auth, async (req, res) => {
   await db.prepare('UPDATE users SET nickname = ? WHERE id = ?').run(nickname, req.user.id);
   const user = await db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
   res.json({ user: publicUser(user), message: '昵称已更新' });
+});
+
+/* ---------------- 修改密码（无需输入原密码） ---------------- */
+app.put('/api/password', auth, async (req, res) => {
+  const password = (req.body || {}).password;
+  if (!password || String(password).length < 6) return res.status(400).json({ error: '新密码至少 6 位' });
+  // 换一个新的 salt 重新哈希，与注册/登录算法保持一致
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = hashPassword(String(password), salt);
+  await db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').run(hash, salt, req.user.id);
+  res.json({ ok: true, message: '密码已更新' });
 });
 
 /* ---------------- 会员模拟开通（仅开发测试） ---------------- */
@@ -669,9 +764,9 @@ app.put('/api/accounts/:id', auth, async (req, res) => {
   if (!acc) return res.status(404).json({ error: '账户不存在' });
   const name = String((req.body || {}).name || '').trim();
   if (!name) return res.status(400).json({ error: '请输入账户名称' });
-  const dup = await db.prepare('SELECT id FROM accounts WHERE user_id = ? AND name = ? AND id != ?')
-    .get(req.user.id, name, acc.id);
-  if (dup) return res.status(409).json({ error: '账户已存在' });
+  const dup = await db.prepare('SELECT id FROM accounts WHERE user_id = ? AND name = ? AND IFNULL(parent_id,0) = IFNULL(?,0) AND id != ?')
+    .get(req.user.id, name, acc.parent_id, acc.id);
+  if (dup) return res.status(409).json({ error: '同级下已存在同名账户' });
   await db.prepare('UPDATE accounts SET name = ? WHERE id = ? AND user_id = ?').run(name, acc.id, req.user.id);
   res.json({ account: await db.prepare('SELECT * FROM accounts WHERE id = ?').get(acc.id) });
 });
@@ -688,18 +783,49 @@ app.delete('/api/categories/:id', auth, async (req, res) => {
   res.json({ ok: true });
 });
 
-/* ---------------- 账户（按用户隔离） ---------------- */
+/* ---------------- 账户（按用户隔离，支持一二级） ---------------- */
 app.get('/api/accounts', auth, async (req, res) => {
-  const rows = await db.prepare('SELECT * FROM accounts WHERE user_id = ? ORDER BY id').all(req.user.id);
+  const rows = await db.prepare('SELECT * FROM accounts WHERE user_id = ? ORDER BY sort_order, id').all(req.user.id);
   res.json({ accounts: rows });
+});
+
+// 拖拽排序：按传入的账户 id 顺序更新 sort_order（同一层级内）
+app.post('/api/accounts/reorder', auth, async (req, res) => {
+  const ids = (req.body || {}).ids;
+  if (!Array.isArray(ids) || !ids.length) return res.status(400).json({ error: '参数 ids 应为账户 id 数组' });
+  const rows = [];
+  for (const id of ids) {
+    const r = await db.prepare('SELECT id, parent_id FROM accounts WHERE id = ? AND user_id = ?')
+      .get(Number(id), req.user.id);
+    if (r) rows.push(r);
+  }
+  if (!rows.length) return res.json({ ok: true });
+  const levels = new Set(rows.map((r) => (r.parent_id === null ? 'root' : `p${r.parent_id}`)));
+  if (levels.size > 1) return res.status(400).json({ error: '只能对同一层级的账户进行排序' });
+  const update = await db.prepare('UPDATE accounts SET sort_order = ? WHERE id = ? AND user_id = ?');
+  for (let i = 0; i < rows.length; i++) await update.run(i, rows[i].id, req.user.id);
+  res.json({ ok: true });
 });
 
 app.post('/api/accounts', auth, async (req, res) => {
   const name = String((req.body || {}).name || '').trim();
   if (!name) return res.status(400).json({ error: '请输入账户名称' });
-  const dup = await db.prepare('SELECT id FROM accounts WHERE user_id = ? AND name = ?').get(req.user.id, name);
-  if (dup) return res.status(409).json({ error: '账户已存在' });
-  const info = await db.prepare('INSERT INTO accounts (user_id, name) VALUES (?,?)').run(req.user.id, name);
+  let pid = null;
+  if (req.body.parent_id) {
+    const parent = await db.prepare('SELECT * FROM accounts WHERE id = ? AND user_id = ?')
+      .get(req.body.parent_id, req.user.id);
+    if (!parent) return res.status(404).json({ error: '父账户不存在' });
+    if (parent.parent_id) return res.status(400).json({ error: '最多支持两级账户' });
+    pid = parent.id;
+  }
+  const dup = await db.prepare('SELECT id FROM accounts WHERE user_id = ? AND name = ? AND IFNULL(parent_id,0) = IFNULL(?,0)')
+    .get(req.user.id, name, pid);
+  if (dup) return res.status(409).json({ error: '同级下已存在同名账户' });
+  const nextOrder = (await db.prepare(
+    'SELECT COALESCE(MAX(sort_order), -1) + 1 AS o FROM accounts WHERE user_id = ? AND parent_id IS ?'
+  ).get(req.user.id, pid)).o;
+  const info = await db.prepare('INSERT INTO accounts (user_id, name, parent_id, sort_order) VALUES (?,?,?,?)')
+    .run(req.user.id, name, pid, nextOrder);
   res.json({ account: await db.prepare('SELECT * FROM accounts WHERE id = ?').get(info.lastInsertRowid) });
 });
 
@@ -707,6 +833,8 @@ app.delete('/api/accounts/:id', auth, async (req, res) => {
   const acc = await db.prepare('SELECT * FROM accounts WHERE id = ? AND user_id = ?')
     .get(req.params.id, req.user.id);
   if (!acc) return res.status(404).json({ error: '账户不存在' });
+  const child = await db.prepare('SELECT id FROM accounts WHERE parent_id = ? LIMIT 1').get(acc.id);
+  if (child) return res.status(400).json({ error: '该账户下存在子账户，请先删除子账户' });
   await db.prepare('DELETE FROM accounts WHERE id = ? AND user_id = ?').run(acc.id, req.user.id);
   await db.prepare('UPDATE transactions SET account_id = NULL WHERE account_id = ? AND user_id = ?')
     .run(acc.id, req.user.id);
@@ -794,18 +922,38 @@ app.post('/api/transactions', auth, async (req, res) => {
   if (type !== 'income' && type !== 'expense') return res.status(400).json({ error: '类型应为收入或支出' });
   if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: '请选择日期' });
   if (!(await validateRefs(req, res))) return;
-  // 防重复录入：
-  // 1) 同一天已有相同金额（收入/支出类型也相同）的记录 → 不再录入并提示
-  // 2) 同一张截图已绑定在其他记录上 → 不再录入并提示
-  const dup = await db.prepare(`
-    SELECT id, amount, date, type FROM transactions
+  const img = cleanImageUrl(image_url, req.user.id);
+
+  // 查重：同一天 + 相同金额 + 相同类型的已有记录
+  const dups = await db.prepare(`
+    SELECT id, amount, date, type, image_url FROM transactions
     WHERE user_id = ? AND amount = ? AND date = ? AND type = ?
-    LIMIT 1
-  `).get(req.user.id, amt, date, type);
-  if (dup) {
+    ORDER BY id
+  `).all(req.user.id, amt, date, type);
+
+  if (dups.length) {
+    // 智能补图：同日同金额同类型的记录已存在，但它还没有截图，且本次上传了新截图 →
+    // 不新增账目，只把截图补绑到那条记录上（金额/日期/分类/账户等原信息保持不变）
+    const noShot = img ? dups.find(d => !d.image_url) : null;
+    if (noShot) {
+      const usedElsewhere = await db.prepare(
+        'SELECT id FROM transactions WHERE user_id = ? AND image_url = ? AND id != ? LIMIT 1'
+      ).get(req.user.id, img, noShot.id);
+      if (usedElsewhere) {
+        return res.status(409).json({ error: '这张截图已属于其他记录，请勿重复保存' });
+      }
+      await db.prepare('UPDATE transactions SET image_url = ? WHERE id = ? AND user_id = ?')
+        .run(img, noShot.id, req.user.id);
+      return res.json({
+        mode: 'attach',
+        transaction: await db.prepare('SELECT * FROM transactions WHERE id = ?').get(noShot.id)
+      });
+    }
+    // 已有同笔记录且它已有截图（或本次没传截图）→ 维持原拒绝，不重复录入
+    const dup = dups[0];
     return res.status(409).json({ error: `已存在相同记录（${dup.date} ${dup.type === 'income' ? '收入' : '支出'} ${dup.amount} 元），请勿重复录入` });
   }
-  const img = cleanImageUrl(image_url, req.user.id);
+
   if (img) {
     const imgDup = await db.prepare(
       'SELECT id FROM transactions WHERE user_id = ? AND image_url = ? LIMIT 1'

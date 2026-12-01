@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>个人账本</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=2611302006">
 </head>
 <body>
 
@@ -57,6 +57,15 @@
     <section id="view-record" class="view">
       <div class="card">
         <div class="card-title" id="formTitle">记一笔</div>
+        <div class="ocr-area">
+          <button id="ocrBtn" class="ocr-btn" type="button">📸 从截图自动识别</button>
+          <input id="ocrInput" type="file" accept="image/*" class="hidden">
+          <div id="ocrStatus" class="ocr-status hidden"></div>
+          <div id="ocrPreview" class="ocr-preview hidden">
+            <img id="ocrPreviewImg" alt="截图预览">
+            <span class="ocr-preview-tip">截图已保存，随本条记录一起存档 · 点击图片可放大</span>
+          </div>
+        </div>
         <div class="type-switch">
           <button id="typeExpense" class="type-btn active">支出</button>
           <button id="typeIncome" class="type-btn">收入</button>
@@ -94,7 +103,12 @@
       </div>
       <div id="listSummary" class="list-summary"></div>
       <div id="txList" class="tx-list"></div>
+      <div id="txSummary" class="tx-summary hidden"></div>
       <div id="monthlyTable"></div>
+      <div id="listSaveRow" class="list-save-row hidden">
+        <button id="listSaveBtn" class="list-save-btn">💾 保存</button>
+        <button id="listExportBtn" class="list-export-btn">📊 导出 Excel</button>
+      </div>
     </section>
 
     <!-- 日历 -->
@@ -127,9 +141,10 @@
         </div>
       </div>
       <div class="card">
-        <div class="card-title">账户管理</div>
+        <div class="card-title">账户管理（支持二级账户）</div>
         <div id="accManage" class="acc-manage"></div>
         <div class="add-row">
+          <select id="newAccParent"><option value="">作为一级账户</option></select>
           <input id="newAccName" type="text" placeholder="账户名称" maxlength="10">
           <button id="addAccBtn" class="btn-primary btn-sm">添加</button>
         </div>
@@ -151,7 +166,78 @@
   </div>
 </div>
 
+<!-- 修改密码（无需原密码） -->
+<div id="pwdModal" class="modal-mask hidden">
+  <div class="modal">
+    <div class="modal-title">修改密码</div>
+    <div class="modal-text">设置一个新密码，无需输入原密码。修改后请用新密码登录。</div>
+    <input id="pwdNewInput" type="password" placeholder="新密码（至少 6 位）" class="modal-input">
+    <input id="pwdConfirmInput" type="password" placeholder="再次输入新密码" class="modal-input">
+    <div class="modal-actions">
+      <button id="pwdCancel" class="btn-ghost">取消</button>
+      <button id="pwdSave" class="btn-primary btn-sm">保存</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden"></div>
-<script src="/app.js"></script>
+
+<!-- 截图放大查看 -->
+<div id="imgModal" class="img-modal hidden">
+  <img id="imgModalImg" alt="截图放大查看">
+</div>
+
+<!-- 当天截图相册 -->
+<div id="galleryModal" class="modal-mask hidden">
+  <div class="modal gallery-modal">
+    <div class="modal-title" id="galleryTitle">当天截图</div>
+    <div id="galleryBody" class="gallery-body"></div>
+    <div class="modal-actions">
+      <button id="galleryClose" class="btn-ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// 平台网关要求每个请求带 sharecode：统一给 /uploads/ 图片补上访问码
+(function () {
+  var code = new URLSearchParams(location.search).get('sharecode') || '';
+  try { if (!code) code = localStorage.getItem('ledger_sharecode') || sessionStorage.getItem('ledger_sharecode') || ''; } catch (e) {}
+  if (code) { try { localStorage.setItem('ledger_sharecode', code); sessionStorage.setItem('ledger_sharecode', code); } catch (e) {} }
+  if (!code) return;
+  function getToken() {
+    var t = '';
+    // 优先用 app.js 的实时 token（内存变量，最可靠）
+    try { if (typeof window.__getToken === 'function') t = window.__getToken() || ''; } catch (e) {}
+    if (!t) { try { t = new URLSearchParams(location.search).get('st') || ''; } catch (e) {} }
+    if (!t) { try { t = localStorage.getItem('ledger_session_token') || ''; } catch (e) {} }
+    return t;
+  }
+  function fix(img) {
+    try {
+      var src = img.getAttribute('src');
+      if (src && src.indexOf('/uploads/') === 0) {
+        var token = getToken(); // 每次实时取，避免页面加载时未登录导致 token 为空
+        var extra = '';
+        if (src.indexOf('sharecode=') < 0) extra += (src.indexOf('?') >= 0 ? '&' : '?') + 'sharecode=' + encodeURIComponent(code);
+        if (token && src.indexOf('t=') < 0) extra += (src.indexOf('?') >= 0 || extra ? '&' : '?') + 't=' + encodeURIComponent(token);
+        if (extra) img.setAttribute('src', src + extra);
+      }
+    } catch (e) {}
+  }
+  var obs = new MutationObserver(function (muts) {
+    muts.forEach(function (m) {
+      m.addedNodes.forEach(function (n) {
+        if (n.nodeType !== 1) return;
+        if (n.tagName === 'IMG') fix(n);
+        n.querySelectorAll && n.querySelectorAll('img').forEach(fix);
+      });
+      if (m.attributeName === 'src' && m.target.tagName === 'IMG') fix(m.target);
+    });
+  });
+  obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+})();
+</script>
+<script src="/app.js?v=2611302009"></script>
 </body>
 </html>
